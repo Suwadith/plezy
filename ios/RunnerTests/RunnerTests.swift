@@ -1305,26 +1305,127 @@ extension MpvPlayerContractTests {
     XCTAssertTrue(core.pauseWrites.isEmpty)
     XCTAssertTrue(core.videoWrites.isEmpty)
   }
+
+  func testExternalDisplayManagerStartsDisabledAndTracksPlayback() {
+    let manager = ExternalDisplayManager()
+    var enabledChanges: [Bool] = []
+    manager.setAccessoryEnabledHandler { enabledChanges.append($0) }
+    XCTAssertEqual(enabledChanges, [false])
+    XCTAssertFalse(manager.isExternalDisplayEnabled)
+
+    let core = ExternalDisplayPlaybackCore()
+    manager.attach(core: core)
+    manager.setPlaybackActive(false, for: core)
+    XCTAssertEqual(enabledChanges, [false], "Initial hidden setup must stay mirrored")
+
+    manager.setPlaybackActive(true, for: core)
+    XCTAssertTrue(manager.isExternalDisplayEnabled)
+    XCTAssertEqual(enabledChanges, [false, true])
+
+    manager.setPlaybackActive(false, for: core)
+    XCTAssertFalse(manager.isExternalDisplayEnabled)
+    XCTAssertEqual(enabledChanges, [false, true, false])
+
+    manager.detach(core: core)
+    XCTAssertEqual(enabledChanges, [false, true, false])
+  }
+
+  func testExternalDisplayManagerPreservesStateAcrossVideoReplacement() {
+    let manager = ExternalDisplayManager()
+    var enabledChanges: [Bool] = []
+    manager.setAccessoryEnabledHandler { enabledChanges.append($0) }
+
+    let firstCore = ExternalDisplayPlaybackCore()
+    manager.attach(core: firstCore)
+    manager.setPlaybackActive(true, for: firstCore)
+    manager.detach(core: firstCore, preserveExternalDisplay: true)
+    XCTAssertTrue(manager.isExternalDisplayEnabled)
+    XCTAssertEqual(enabledChanges, [false, true])
+
+    let secondCore = ExternalDisplayPlaybackCore()
+    manager.attach(core: secondCore)
+    manager.setPlaybackActive(false, for: secondCore)
+    XCTAssertTrue(manager.isExternalDisplayEnabled, "Replacement init must not flicker back to mirroring")
+
+    manager.setPlaybackActive(true, for: secondCore)
+    manager.detach(core: secondCore, preserveExternalDisplay: false)
+    XCTAssertFalse(manager.isExternalDisplayEnabled)
+    XCTAssertEqual(enabledChanges, [false, true, false])
+  }
+
+  func testExternalDisplayManagerClearsPreservationOnFailureOrTimeout() {
+    let manager = ExternalDisplayManager(preservationTimeout: 0.05)
+    var enabledChanges: [Bool] = []
+    manager.setAccessoryEnabledHandler { enabledChanges.append($0) }
+
+    let firstCore = ExternalDisplayPlaybackCore()
+    manager.attach(core: firstCore)
+    manager.setPlaybackActive(true, for: firstCore)
+    manager.detach(core: firstCore, preserveExternalDisplay: true)
+
+    let failedCore = ExternalDisplayPlaybackCore()
+    manager.attach(core: failedCore)
+    manager.detach(core: failedCore, preserveExternalDisplay: false)
+    XCTAssertFalse(manager.isExternalDisplayEnabled)
+    XCTAssertEqual(enabledChanges, [false, true, false])
+
+    let thirdCore = ExternalDisplayPlaybackCore()
+    manager.attach(core: thirdCore)
+    manager.setPlaybackActive(true, for: thirdCore)
+    manager.detach(core: thirdCore, preserveExternalDisplay: true)
+    XCTAssertTrue(manager.isExternalDisplayEnabled)
+
+    pump(0.15)
+    XCTAssertFalse(manager.isExternalDisplayEnabled, "Orphaned preservation must expire cleanly")
+    XCTAssertEqual(enabledChanges, [false, true, false, true, false])
+  }
+
+  func testExternalDisplayManagerDoesNotPreserveBeforePlaybackBecomesVisible() {
+    let manager = ExternalDisplayManager()
+    let core = ExternalDisplayPlaybackCore()
+    manager.attach(core: core)
+    manager.detach(core: core, preserveExternalDisplay: true)
+    XCTAssertFalse(manager.isExternalDisplayEnabled)
+  }
 }
 
 #if compiler(>=6.4)
   /// Built with the iOS 27 SDK, the app gets its video-only external-display
-  /// scene only for a registered scene accessory; iOS mirrors the device
-  /// without one (#2471).
+  /// scene only while a registered scene accessory is enabled; iOS mirrors the
+  /// device otherwise (#2471).
   final class ExternalDisplayAccessoryTests: XCTestCase {
     @MainActor
-    func testRootViewControllerRegistersExternalDisplayAccessory() throws {
+    func testRootViewControllerRegistersDisabledExternalDisplayAccessory() throws {
       guard #available(iOS 27.0, *) else { throw XCTSkip("Scene accessories need iOS 27") }
 
-      let controller = try XCTUnwrap(
-        UIApplication.shared.connectedScenes
-          .compactMap { $0 as? UIWindowScene }
-          .filter { !ExternalDisplayManager.isExternalDisplayRole($0.session.role) }
-          .flatMap(\.windows)
-          .lazy.compactMap { $0.rootViewController as? PlezyFlutterViewController }
-          .first)
+      let controller = try rootFlutterViewController()
       let registration = try XCTUnwrap(controller.externalDisplayAccessory as? UISceneAccessoryRegistration)
+      XCTAssertFalse(registration.isEnabled, "External display accessory must stay disabled outside playback")
+    }
+
+    @MainActor
+    func testRootViewControllerAccessoryFollowsPlaybackLifecycle() throws {
+      guard #available(iOS 27.0, *) else { throw XCTSkip("Scene accessories need iOS 27") }
+
+      let controller = try rootFlutterViewController()
+      let registration = try XCTUnwrap(controller.externalDisplayAccessory as? UISceneAccessoryRegistration)
+      let window = try XCTUnwrap(controller.view.window)
+      let core = MpvPlayerCore()
+      XCTAssertTrue(core.initialize(in: window))
+      defer {
+        core.dispose()
+        core.queue.sync {}
+        XCTAssertFalse(registration.isEnabled)
+      }
+
+      core.setVisible(false)
+      XCTAssertFalse(registration.isEnabled)
+
+      core.setVisible(true)
       XCTAssertTrue(registration.isEnabled)
+
+      core.setVisible(false)
+      XCTAssertFalse(registration.isEnabled)
     }
 
     @MainActor
@@ -1336,6 +1437,17 @@ extension MpvPlayerContractTests {
       XCTAssertEqual(configuration.role, .windowExternalDisplayNonInteractive)
       XCTAssertTrue(configuration.sceneClass == UIWindowScene.self)
       XCTAssertTrue(configuration.delegateClass == ExternalDisplaySceneDelegate.self)
+    }
+
+    @MainActor
+    private func rootFlutterViewController() throws -> PlezyFlutterViewController {
+      try XCTUnwrap(
+        UIApplication.shared.connectedScenes
+          .compactMap { $0 as? UIWindowScene }
+          .filter { !ExternalDisplayManager.isExternalDisplayRole($0.session.role) }
+          .flatMap(\.windows)
+          .lazy.compactMap { $0.rootViewController as? PlezyFlutterViewController }
+          .first)
     }
   }
 #endif

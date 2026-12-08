@@ -88,7 +88,12 @@ class MpvPlayerCore: MpvPlayerCoreBase {
     guard containerView != nil else { return }
 
     isVisible = visible
-    if visible { refreshExternalDisplayAttachment() }
+    #if os(iOS)
+      ExternalDisplayManager.shared.setPlaybackActive(visible, for: self)
+      refreshExternalDisplayAttachment()
+    #else
+      if visible { refreshExternalDisplayAttachment() }
+    #endif
     setContainerHidden(!visible)
     if !visible { mainBlankView?.isHidden = true }
   }
@@ -193,10 +198,10 @@ class MpvPlayerCore: MpvPlayerCoreBase {
     if let externalSuperview {
       moveContainerView(to: externalSuperview)
       setMainBlankViewVisible(true)
-    } else if isVisible, let window {
-      moveContainerView(to: window)
-      setMainBlankViewVisible(false)
     } else {
+      if (isVisible || (!isPipActive && !isPipStarting)), let window {
+        moveContainerView(to: window)
+      }
       setMainBlankViewVisible(false)
     }
 
@@ -854,7 +859,8 @@ class MpvPlayerCore: MpvPlayerCoreBase {
 
     NotificationCenter.default.removeObserver(self)
     #if os(iOS)
-      ExternalDisplayManager.shared.detach(core: self)
+      ExternalDisplayManager.shared.detach(
+        core: self, preserveExternalDisplay: preserveDisplayCriteria)
     #endif
     disposeSharedState(destroySynchronously: false)
 

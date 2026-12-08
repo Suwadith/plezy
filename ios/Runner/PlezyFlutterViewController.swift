@@ -6,11 +6,12 @@ import UIKit
 ///
 /// Registers the scene accessory behind the video-only external-display scene
 /// (`ExternalDisplaySceneDelegate`). Apps built with the iOS 27 SDK get that
-/// scene only for a registered accessory, and iOS mirrors the device without
-/// one; older SDKs get it from the Info.plist scene roles. The registration
-/// lasts as long as this controller, so a connected display stays black
-/// outside playback, as before. The API ships with the iOS 27.0 SDK and Swift
-/// 6.4, so it is gated on the compiler.
+/// scene only while a registered accessory is enabled, and iOS mirrors the
+/// device otherwise; older SDKs get it from the Info.plist scene roles. The
+/// registration starts disabled and is enabled by `ExternalDisplayManager` only
+/// during video playback so menus and catalogs continue mirroring until a video
+/// plays. The API ships with the iOS 27.0 SDK and Swift 6.4, so it is gated on
+/// the compiler.
 ///
 /// Bridges the iPhone Duo layout signals Flutter does not expose on iOS — the
 /// edge holding the system's vertical bar, the hinge, and the reserved regions
@@ -46,8 +47,15 @@ class PlezyFlutterViewController: FlutterViewController {
     #if compiler(>=6.4)
       // An iPhone or iPad app on a Mac or Apple Vision Pro has no external display, and the API is unavailable there.
       if #available(iOS 27.0, *), !ProcessInfo.processInfo.isiOSAppOnMac, !ProcessInfo.processInfo.isiOSAppOnVision {
-        externalDisplayAccessory = registerSceneAccessory(
+        let registration = registerSceneAccessory(
           .externalNonInteractive(sceneConfiguration: ExternalDisplayManager.makeSceneAccessoryConfiguration()))
+        registration.isEnabled = ExternalDisplayManager.shared.isExternalDisplayEnabled
+        externalDisplayAccessory = registration
+        ExternalDisplayManager.shared.setAccessoryEnabledHandler { [weak registration] enabled in
+          MainActor.assumeIsolated {
+            registration?.isEnabled = enabled
+          }
+        }
       }
     #endif
 
